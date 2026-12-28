@@ -298,6 +298,13 @@ class TraceLoader(QtCore.QThread):
 # ----------------------------------------------------------------------------
 # dF/F
 # ----------------------------------------------------------------------------
+def _sliding_mean(F, window):
+    pad = window // 2
+    Fp = np.pad(F, (pad, window - 1 - pad), mode="edge")
+    sw = np.lib.stride_tricks.sliding_window_view(Fp, window)
+    return sw.mean(axis=1)
+
+
 def _sliding_percentile(F, window, p):
     pad = window // 2
     Fp = np.pad(F, (pad, window - 1 - pad), mode="edge")
@@ -313,14 +320,15 @@ def compute_dff(trace, window, method="median"):
     window = int(np.clip(window, 1, n))
     if method == "mean":
         F0 = uniform_filter1d(F, size=window, mode="nearest") if _HAVE_SCIPY \
-            else _sliding_percentile(F, window, 25)
+            else _sliding_mean(F, window)
     elif method == "median":
         F0 = median_filter(F, size=window, mode="nearest") if _HAVE_SCIPY \
-            else _sliding_percentile(F, window, 25)
+            else _sliding_percentile(F, window, 50)
     elif method.startswith("pct"):
         F0 = _sliding_percentile(F, window, float(method.split("_")[1]))
     else:
-        F0 = uniform_filter1d(F, size=window, mode="nearest")
+        F0 = uniform_filter1d(F, size=window, mode="nearest") if _HAVE_SCIPY \
+            else _sliding_mean(F, window)
     F0 = np.where(np.abs(F0) < 1e-6, 1e-6, F0)
     return (F - F0) / F0
 
@@ -528,9 +536,12 @@ class Viewer(QtWidgets.QMainWindow):
         brow.addWidget(self.bin_on)
         brow.addWidget(QtWidgets.QLabel("factor"))
         self.bin_spin = QtWidgets.QSpinBox()
-        self.bin_spin.setRange(2, 200)
-        self.bin_spin.setValue(14)   # ~18 um hexagon at ~1.3 um/px; editable
+        max_bin = max(2, min(200, min(self.stack.H, self.stack.W)))
+        self.bin_spin.setRange(2, max_bin)
+        self.bin_spin.setValue(min(14, max_bin))   # ~18 um hexagon at ~1.3 um/px; editable
         self.bin_spin.setEnabled(False)
+        if min(self.stack.H, self.stack.W) < 2:
+            self.bin_on.setEnabled(False)
         brow.addWidget(self.bin_spin)
         brow.addStretch(1)
         lv.addLayout(brow)
@@ -839,11 +850,16 @@ class Viewer(QtWidgets.QMainWindow):
 
     def _on_bin_changed(self):
         self.bin_spin.setEnabled(self.bin_on.isChecked())
-        new_bin = self.bin_spin.value() if self.bin_on.isChecked() else 1
+        max_bin = max(1, min(self.stack.H, self.stack.W))
+        new_bin = min(self.bin_spin.value(), max_bin) if self.bin_on.isChecked() else 1
         if new_bin == self.bin:
             return
         self.bin = new_bin
-        self._clear_rois()        # manual coords live in binned pixels -> invalid
+        # Manual ROI coordinates live in binned pixels -> clear them, while
+        # preserving active imported ROIs (their traces use full-res pixels).
+        for e in list(self.rois):
+            if e.get("source") != "imported":
+                self._remove_roi(e["roi"])
         self._refresh_imported_geometry()
         self.levels = None        # refit contrast for the binned image
         self._display_from_tile(self.current_v)
@@ -1125,6 +1141,8 @@ class Viewer(QtWidgets.QMainWindow):
         # ROI is drawn on the binned display -> slices are in binned pixels
         sl, _ = roi.getArraySlice(self._probe_frame(), self.img_item,
                                   axes=(0, 1), returnSlice=True)
+        if sl is None or sl[0] is None or sl[1] is None:
+            return None
         rb0 = max(0, int(sl[0].start)); rb1 = min(self.Hb, int(sl[0].stop))
         cb0 = max(0, int(sl[1].start)); cb1 = min(self.Wb, int(sl[1].stop))
         hb, wb = rb1 - rb0, cb1 - cb0
